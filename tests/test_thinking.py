@@ -24,9 +24,10 @@ Three properties, in the order they matter:
 import pytest
 
 from direktoro import (
-    EFFORT_LEVELS, THINKING_ADAPTIVE, THINKING_BUDGET, THINKING_DISABLED,
-    Thinking, ThinkingSupport, ThinkingUnsupported, call_identity_fields,
-    canonical_json, model_info, resolved_decoding_params, thinking_support)
+    EFFORT_LEVELS, THINKING_ADAPTIVE, THINKING_BETWEEN_TOOLS, THINKING_BUDGET,
+    THINKING_DISABLED, Thinking, ThinkingSupport, ThinkingUnsupported,
+    call_identity_fields, canonical_json, model_info, resolved_decoding_params,
+    split_decoding_config, thinking_support)
 from direktoro.providers import AnthropicAdapter
 
 
@@ -1208,6 +1209,133 @@ class TestRegistryThinkingDeclarations:
             "google/gemini-3.7-flash", max_tokens=4096,
             thinking=Thinking(effort="high")) == {
                 "max_tokens": 4096, "reasoning_effort": "high"}
+
+
+SONNET_5_5 = "claude-sonnet-5-5"
+OPUS_5_5 = "claude-opus-5-5"
+HAIKU_5_5 = "claude-haiku-5-5"
+
+
+class TestThe55Generation:
+    """Opus 5.5, Sonnet 5.5 and Haiku 5.5 answer `disabled` three different
+    ways (thinking documentation, read 2026-12-01), and Sonnet 5.5 turns
+    up-front thinking off with a value no earlier model takes. Each answer is
+    asserted where it reaches the wire."""
+
+    def test_all_three_think_when_nothing_is_sent(self):
+        for model in (SONNET_5_5, OPUS_5_5, HAIKU_5_5):
+            assert thinking_support(model).default_on is True, model
+            assert set(thinking_support(model).efforts) == set(EFFORT_LEVELS)
+
+    def test_the_default_efforts_are_the_documented_ones(self):
+        assert thinking_support(SONNET_5_5).default_effort == "high"
+        assert thinking_support(OPUS_5_5).default_effort == "medium"
+        assert thinking_support(HAIKU_5_5).default_effort == "medium"
+
+    def test_between_tools_is_sent_alone_on_sonnet_5_5(self):
+        dec = resolved_decoding_params(
+            SONNET_5_5, max_tokens=4096,
+            thinking=Thinking(mode=THINKING_BETWEEN_TOOLS, effort="low"))
+        assert dec == {"max_tokens": 4096,
+                       "output_config": {"effort": "low"},
+                       "thinking": {"type": "between_tools"}}
+
+    @pytest.mark.parametrize("effort", ["xhigh", "max"])
+    def test_between_tools_is_refused_above_high(self, effort):
+        with pytest.raises(ThinkingUnsupported, match="'high' or below"):
+            resolved_decoding_params(
+                SONNET_5_5, max_tokens=4096,
+                thinking=Thinking(mode=THINKING_BETWEEN_TOOLS, effort=effort))
+
+    def test_between_tools_with_no_effort_is_judged_at_the_default(self):
+        # The default is high, which is the ceiling itself, so it passes.
+        dec = resolved_decoding_params(
+            SONNET_5_5, max_tokens=4096,
+            thinking=Thinking(mode=THINKING_BETWEEN_TOOLS))
+        assert dec["thinking"] == {"type": "between_tools"}
+        assert "output_config" not in dec
+
+    def test_disabled_on_sonnet_5_5_is_refused_and_never_translated(self):
+        with pytest.raises(ThinkingUnsupported) as e:
+            resolved_decoding_params(
+                SONNET_5_5, max_tokens=4096,
+                thinking=Thinking(mode=THINKING_DISABLED, effort="low"))
+        # Named as the alternative, so the caller can choose it; not sent.
+        assert "between_tools" in str(e.value)
+        assert "adaptive" in str(e.value)
+
+    @pytest.mark.parametrize("model", [OPUS_5_5, HAIKU_5_5, SONNET_5, OPUS_5])
+    def test_between_tools_is_refused_on_every_other_anthropic_model(
+            self, model):
+        with pytest.raises(ThinkingUnsupported, match="between_tools"):
+            resolved_decoding_params(
+                model, max_tokens=4096,
+                thinking=Thinking(mode=THINKING_BETWEEN_TOOLS, effort="low"))
+
+    def test_between_tools_has_no_rendering_on_the_openai_wires(self):
+        for model in (GPT, GLM):
+            with pytest.raises(ThinkingUnsupported, match="between_tools"):
+                resolved_decoding_params(
+                    model, max_tokens=4096,
+                    thinking=Thinking(mode=THINKING_BETWEEN_TOOLS))
+
+    def test_a_display_beside_between_tools_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match="between_tools"):
+            Thinking(mode=THINKING_BETWEEN_TOOLS, display="summarized")
+
+    @pytest.mark.parametrize("effort", [None, "low", "high", "max"])
+    def test_opus_5_5_cannot_disable_at_any_effort(self, effort):
+        with pytest.raises(ThinkingUnsupported, match="cannot be turned off"):
+            resolved_decoding_params(
+                OPUS_5_5, max_tokens=4096,
+                thinking=Thinking(mode=THINKING_DISABLED, effort=effort))
+
+    def test_haiku_5_5_disables_at_high_or_below(self):
+        dec = resolved_decoding_params(
+            HAIKU_5_5, max_tokens=4096,
+            thinking=Thinking(mode=THINKING_DISABLED, effort="high"))
+        assert dec["thinking"] == {"type": "disabled"}
+        with pytest.raises(ThinkingUnsupported, match="'high' or below"):
+            resolved_decoding_params(
+                HAIKU_5_5, max_tokens=4096,
+                thinking=Thinking(mode=THINKING_DISABLED, effort="xhigh"))
+
+    def test_between_tools_lifts_the_starving_cap_guard(self):
+        # No up-front thinking, so a small cap has nothing to starve.
+        with pytest.raises(ThinkingUnsupported, match="cannot fit"):
+            resolved_decoding_params(SONNET_5_5, max_tokens=1024)
+        dec = resolved_decoding_params(
+            SONNET_5_5, max_tokens=1024,
+            thinking=Thinking(mode=THINKING_BETWEEN_TOOLS))
+        assert dec["max_tokens"] == 1024
+
+    def test_between_tools_fingerprints_apart_from_adaptive(self):
+        def identity(spec):
+            return canonical_json(call_identity_fields(
+                SONNET_5_5, decoding_params=resolved_decoding_params(
+                    SONNET_5_5, max_tokens=4096, thinking=spec)))
+        assert identity(Thinking(mode=THINKING_BETWEEN_TOOLS, effort="low")) \
+            != identity(Thinking(mode=THINKING_ADAPTIVE, effort="low"))
+
+    def test_the_config_key_reaches_the_mode(self):
+        _, spec = split_decoding_config(
+            {"thinking_mode": "between_tools", "thinking_effort": "medium"})
+        assert spec == Thinking(mode=THINKING_BETWEEN_TOOLS, effort="medium")
+
+    def test_the_between_tools_ceiling_is_validated_like_the_disabled_one(
+            self):
+        with pytest.raises(ValueError, match="without THINKING_BETWEEN_TOOLS"):
+            ThinkingSupport(modes=(THINKING_ADAPTIVE,), efforts=("high",),
+                            default_effort="high",
+                            between_tools_max_effort="high")
+        with pytest.raises(ValueError, match="declared efforts"):
+            ThinkingSupport(modes=(THINKING_BETWEEN_TOOLS,),
+                            efforts=("high",), default_effort="high",
+                            between_tools_max_effort="max")
+        with pytest.raises(ValueError, match="needs default_effort"):
+            ThinkingSupport(modes=(THINKING_BETWEEN_TOOLS,),
+                            efforts=("high",),
+                            between_tools_max_effort="high")
 
 
 def _anthropic_entries():

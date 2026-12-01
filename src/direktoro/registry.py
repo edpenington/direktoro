@@ -85,9 +85,9 @@ probe, and the date — and what the values in this table rest on TODAY is:
   - DIRECT entries (Anthropic, OpenAI) rest on the vendor's PUBLISHED MODEL
     REFERENCE — the model and deprecation tables, the migration guide, the
     thinking and reasoning documentation, the API reference. The reads
-    currently in the table are from 2026-07-31, 2026-08-01, 2026-08-12 and
-    2026-08-14. No Anthropic or OpenAI endpoint was called to establish any of
-    them, and none needs to be.
+    currently in the table are from 2026-07-31, 2026-08-01, 2026-08-12,
+    2026-08-14 and 2026-12-01. No Anthropic or OpenAI endpoint was called to
+    establish any of them, and none needs to be.
   - ROUTED entries (OpenRouter) rest mostly on LIVE ENDPOINT PROBES: GET
     /api/v1/models and /endpoints for the served upstream, quantization and
     supported_parameters, then a real plain / tool / vision call against the
@@ -209,10 +209,19 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 #   - disabled: no thinking.
 #   - budget:   a fixed thinking-token budget. Pre-4.6 models only — the 4.7+
 #               families REJECT `budget_tokens` with a 400.
+#   - between_tools: no up-front thinking; the model's short progress notes
+#               between tool calls still come back as thinking blocks. Claude
+#               Sonnet 5.5's lowest setting, where `disabled` is a 400; every
+#               other model rejects it. A mode of its own rather than a
+#               spelling of `disabled`: a different wire value with a different
+#               behaviour, so a caller names it, and nothing here translates
+#               one into the other.
 THINKING_ADAPTIVE = "adaptive"
 THINKING_DISABLED = "disabled"
 THINKING_BUDGET = "budget"
-THINKING_MODES = (THINKING_ADAPTIVE, THINKING_DISABLED, THINKING_BUDGET)
+THINKING_BETWEEN_TOOLS = "between_tools"
+THINKING_MODES = (THINKING_ADAPTIVE, THINKING_DISABLED, THINKING_BUDGET,
+                  THINKING_BETWEEN_TOOLS)
 
 # Thinking-block display settings (Anthropic `thinking.display`): whether a
 # thinking block comes back carrying readable reasoning text or an empty string.
@@ -223,11 +232,14 @@ THINKING_MODES = (THINKING_ADAPTIVE, THINKING_DISABLED, THINKING_BUDGET)
 # conflate. Anthropic's thinking documentation, read
 # 2026-08-01: "omitted" is the default on Fable 5, Mythos 5, Opus 5, Sonnet 5,
 # Opus 4.8 and Opus 4.7; "summarized" is the default on Opus 4.6, Sonnet 4.6 and
-# earlier models. But the field itself is accepted on both generations, and in
+# earlier models (re-read 2026-12-01: also "omitted" on Opus 5.5, Sonnet 5.5
+# and Haiku 5.5). But the field itself is accepted on both generations, and in
 # BOTH on-modes — "`display` works in both modes: set it alongside
 # `type: "adaptive"` or `type: "enabled"`" — the docs' own Sonnet 4.6 quickstart
 # sets `display: "summarized"`. It is invalid with `{"type": "disabled"}` alone,
-# where there is nothing to display. Which model accepts which setting is
+# where there is nothing to display, and with `{"type": "between_tools"}`,
+# which "accepts no other field". The beta `"updates"` setting is not modelled.
+# Which model accepts which setting is
 # therefore DECLARED per entry on `ThinkingSupport.displays`, not inferred from
 # the generation the default belongs to.
 THINKING_DISPLAY_SUMMARIZED = "summarized"
@@ -281,6 +293,12 @@ class ThinkingSupport:
       - `budget_min`: the minimum `budget_tokens` on a budget-mode endpoint
         (1024 on every model that still takes one). A budget must also be
         strictly less than `max_tokens`.
+      - `between_tools_max_effort`: the HIGHEST effort at which `{"type":
+        "between_tools"}` is accepted; None means no cap. The same kind of
+        per-request ceiling as `disabled_max_effort`, kept as its own field
+        because it belongs to a different mode: Claude Sonnet 5.5 caps
+        `between_tools` at "high" and rejects `disabled` outright, so one
+        field could not say both.
 
     A model whose entry leaves `thinking` as None is UNDECLARED, not
     unsupported: the seam refuses any explicit thinking spec for it and says so,
@@ -297,6 +315,7 @@ class ThinkingSupport:
     disabled_max_effort: Optional[str] = None
     displays: tuple = ()
     budget_min: int = 1024
+    between_tools_max_effort: Optional[str] = None
 
     def __post_init__(self):
         for mode in self.modes:
@@ -344,6 +363,22 @@ class ThinkingSupport:
                 "can only disable has nothing to display.")
         if self.budget_min < 1:
             raise ValueError("ThinkingSupport.budget_min must be positive")
+        if self.between_tools_max_effort is not None:
+            if THINKING_BETWEEN_TOOLS not in self.modes:
+                raise ValueError(
+                    "ThinkingSupport.between_tools_max_effort is meaningless "
+                    "without THINKING_BETWEEN_TOOLS in modes")
+            if self.between_tools_max_effort not in self.efforts:
+                raise ValueError(
+                    f"ThinkingSupport.between_tools_max_effort "
+                    f"{self.between_tools_max_effort!r} must be one of the "
+                    f"declared efforts {list(self.efforts)}")
+            if self.default_effort is None:
+                raise ValueError(
+                    "ThinkingSupport.between_tools_max_effort needs "
+                    "default_effort, for the reason disabled_max_effort does: "
+                    "a request naming no effort is evaluated at the level in "
+                    "force when `effort` is omitted.")
 
 
 @dataclass(frozen=True)
@@ -431,8 +466,9 @@ class Model:
     acceptances, so an undeclared param is sent rather than guessed at.
 
     A new sampling control is a name in that set rather than a new field.
-    Today's values: Opus 4.7+ and Sonnet 5 refuse all three (the Claude model
-    reference lists them as removed for that family); the GPT-5.x reasoning
+    Today's values: Opus 4.7+, Sonnet 5 and the 5.5 generation refuse all
+    three (the Claude model reference lists them as removed for those
+    models); the GPT-5.x reasoning
     entries refuse `temperature`, which is what their documentation states and
     the only one established for them; both Gemini Flash entries refuse all
     three, which is what their PINNED Vertex endpoints' `supported_parameters`
@@ -645,7 +681,10 @@ SAMPLING_PARAMS = ("temperature", "top_p", "top_k")
 # non-default temperature/top_p/top_k returns a 400. Claude model reference,
 # read 2026-08-01, which lists all three as removed for this family — one
 # documented family fact, recorded once and shared by the entries it covers
-# rather than transcribed per row.
+# rather than transcribed per row. Extended to Opus 5.5, Sonnet 5.5 and Haiku
+# 5.5 on the thinking documentation, read 2026-12-01: on those models
+# "non-default `temperature`, `top_p`, or `top_k` values return a 400 error on
+# every request, regardless of whether thinking is used".
 _NO_SAMPLING = frozenset(SAMPLING_PARAMS)
 
 # The GPT-5.x reasoning entries. Their documentation establishes that they
@@ -692,6 +731,39 @@ _DISPLAYS_BOTH = THINKING_DISPLAYS
 _THINK_OPUS_5 = ThinkingSupport(
     modes=(THINKING_ADAPTIVE, THINKING_DISABLED), efforts=_EFFORTS_4_7,
     default_on=True, default_effort="high", disabled_max_effort="high",
+    displays=_DISPLAYS_BOTH)
+
+# ---- The 5.5 generation: thinking documentation, read 2026-12-01 -----------
+# Its per-model table, one row per model, columns for the `thinking` values a
+# request can send, plus the effort documentation (same date) for the levels
+# and defaults. Each model's row differs, so each gets its own constant.
+#
+# Claude Opus 5.5. "Adaptive (always on)": omitting `thinking` runs adaptive,
+# and `between_tools`, `disabled` and `budget_tokens` are each a 400 ("Requests
+# that set `thinking: {"type": "disabled"}` return a 400 error at every effort
+# level"). All five effort levels; the default is MEDIUM, one below Opus 5's.
+_THINK_OPUS_5_5 = ThinkingSupport(
+    modes=(THINKING_ADAPTIVE,), efforts=_EFFORTS_4_7,
+    default_on=True, default_effort="medium", displays=_DISPLAYS_BOTH)
+
+# Claude Sonnet 5.5. Omitting `thinking` runs adaptive. `disabled` is a 400;
+# the lowest setting is `between_tools`, "Up-front thinking off at `high`
+# effort or below", and it "takes no other field: `display`, `budget_tokens`,
+# or `block_binding` sent with it returns a 400 error". All five effort levels,
+# default `high` (recalibrated from Sonnet 5, so the same name is not the same
+# amount of thinking). Not modelled, because this package sends neither: the
+# per-message effort change `between_tools` refuses, and `block_binding`.
+_THINK_SONNET_5_5 = ThinkingSupport(
+    modes=(THINKING_ADAPTIVE, THINKING_BETWEEN_TOOLS), efforts=_EFFORTS_4_7,
+    default_on=True, default_effort="high", displays=_DISPLAYS_BOTH,
+    between_tools_max_effort="high")
+
+# Claude Haiku 5.5. Omitting `thinking` runs adaptive; `disabled` is "Thinking
+# off at `high` effort or below" (400 at xhigh/max); `between_tools` and
+# `budget_tokens` are 400s. All five effort levels, default `medium`.
+_THINK_HAIKU_5_5 = ThinkingSupport(
+    modes=(THINKING_ADAPTIVE, THINKING_DISABLED), efforts=_EFFORTS_4_7,
+    default_on=True, default_effort="medium", disabled_max_effort="high",
     displays=_DISPLAYS_BOTH)
 
 # Claude Opus 4.8 / 4.7. Adaptive is the only on-mode and it is NOT on by
@@ -865,11 +937,19 @@ MODEL_REGISTRY = {
     # pointer. The routed GLM / Qwen slugs remain the genuinely rolling case
     # (see the module docstring).
     #
-    # FORCED TOOL_CHOICE (every LIVE Anthropic entry below): the Messages API
+    # FORCED TOOL_CHOICE (the LIVE Anthropic entries below): the Messages API
     # documents `tool_choice: {"type": "tool", "name": ...}` — "the model will
     # use the specified tool" — with no per-model carve-out (API reference,
-    # read 2026-08-12), so each live entry states forced_tool_choice=True on
-    # that documentation. The three RETIRED entries state True on a weaker
+    # read 2026-08-12), so each live entry up to the 5.5 generation states
+    # forced_tool_choice=True on that documentation. THE CARVE-OUT ARRIVED
+    # WITH 5.5: the thinking documentation (read 2026-12-01) names Opus 5.5
+    # and Sonnet 5.5 among the models that "reject forced tool use on every
+    # request with a 400 error", so those two state False and a caller runs
+    # tool_choice "auto" plus its own bounded retry, the path the GLM and MiMo
+    # entries already use. Haiku 5.5 is not in that list, and the pricing page
+    # (same date) prices its "any, tool" tool-use system prompt (406 tokens)
+    # where it leaves that cell empty for Opus 5.5 and Sonnet 5.5, so Haiku 5.5
+    # states True. The three RETIRED entries state True on a weaker
     # basis, said plainly: the same tool_choice documentation applied to them
     # while they were live and predates their retirements, but a withdrawn
     # endpoint cannot be re-verified, and the current reference no longer
@@ -882,14 +962,46 @@ MODEL_REGISTRY = {
     # support text and image input, text output, multilingual capabilities,
     # and vision" (models overview, read 2026-08-14) — so each live entry
     # states supports_images=True on that sentence. It covers Opus 5, Opus 4.8,
-    # Opus 4.7, Sonnet 5, Sonnet 4.6 and Haiku 4.5 alike, which is every live
-    # Anthropic id here. The three RETIRED entries state True on the same
+    # Opus 4.7, Sonnet 5, Sonnet 4.6 and Haiku 4.5 alike, and the overview
+    # re-read 2026-12-01 ("All current models support text and image input,
+    # text output, multilingual capabilities, vision, and tool use") covers
+    # Opus 5.5, Sonnet 5.5 and Haiku 5.5, which is every live Anthropic id
+    # here. The three RETIRED entries state True on the same
     # weaker basis as their forced_tool_choice above: Claude 3.5 Sonnet,
     # Sonnet 4 and Opus 4 each documented image input while they were live,
     # the current overview no longer describes them, and a withdrawn endpoint
     # cannot be re-read. The flag has no default so it must be stated, and the
     # new-run gate keeps the value unreachable by anything but provenance.
     #
+    # THE 5.5 GENERATION. Models overview, pricing, thinking and effort pages,
+    # all read 2026-12-01. Each is a dateless pinned snapshot ("Every Claude
+    # model ID is a pinned snapshot, including the dateless IDs"), context 1M,
+    # max output 128K, and each refuses the sampling controls (`_NO_SAMPLING`).
+    # The thinking surface of each is its own constant above, because the
+    # three models answer `disabled` three different ways.
+    #
+    # Sonnet 5.5. Turns up-front thinking off only through `between_tools`;
+    # forced tool_choice is a 400 (see FORCED TOOL_CHOICE above).
+    "claude-sonnet-5-5": Model(
+        PROVIDER_ANTHROPIC, None, ANTHROPIC_KEY_ENV,
+        supports_images=True,
+        forced_tool_choice=False,
+        rejects_sampling=_NO_SAMPLING, thinking=_THINK_SONNET_5_5),
+    # Opus 5.5. Thinking cannot be turned off at all, and its default effort
+    # is medium; forced tool_choice is a 400.
+    "claude-opus-5-5": Model(
+        PROVIDER_ANTHROPIC, None, ANTHROPIC_KEY_ENV,
+        supports_images=True,
+        forced_tool_choice=False,
+        rejects_sampling=_NO_SAMPLING, thinking=_THINK_OPUS_5_5),
+    # Haiku 5.5. Takes `disabled` at high or below, defaults to medium effort,
+    # and honours a forced tool_choice. Priced in two bands by prompt length,
+    # which `direktoro.prices` records only the lower of (see its entry).
+    "claude-haiku-5-5": Model(
+        PROVIDER_ANTHROPIC, None, ANTHROPIC_KEY_ENV,
+        supports_images=True,
+        forced_tool_choice=True,
+        rejects_sampling=_NO_SAMPLING, thinking=_THINK_HAIKU_5_5),
     # Opus 5. Context 1M (default and maximum), max output 128K. Rejects
     # temperature/top_p/top_k like the rest of the 4.7+ family (non-default
     # values return 400). THINKING: adaptive is ON when the `thinking` param is
@@ -1496,14 +1608,17 @@ def model_supports_images(model):
 def supports_forced_tool_choice(model) -> bool:
     """Whether `model`'s endpoint honours a FORCED / named tool_choice.
 
-    True for every direct endpoint (Anthropic, OpenAI) and for three routed
-    entries, the Qwen flagship and both Gemini Flash entries. False for three
-    routed entries: the two GLM vision endpoints, whose Z.AI host 404s a forced
-    tool_choice through OpenRouter, and MiMo, one of whose two pinned hosts does
-    the same for that slug (both confirmed live 2026-07-23; the direct entries'
-    values come from the vendors' published tool-use documentation rather than a
-    probe — see HOW A FACT GETS INTO THIS TABLE, and Gemini 3.7 Flash's True is
-    documentation too, said so on its entry).
+    True for every direct endpoint except two (Anthropic, OpenAI) and for three
+    routed entries, the Qwen flagship and both Gemini Flash entries. False for
+    Claude Opus 5.5 and Claude Sonnet 5.5, which Anthropic documents as
+    rejecting forced tool use on every request with a 400 (thinking
+    documentation, read 2026-12-01), and for three routed entries: the two GLM
+    vision endpoints, whose Z.AI host 404s a forced tool_choice through
+    OpenRouter, and MiMo, one of whose two pinned hosts does the same for that
+    slug (both confirmed live 2026-07-23; the direct entries' values come from
+    the vendors' published tool-use documentation rather than a probe — see HOW
+    A FACT GETS INTO THIS TABLE, and Gemini 3.7 Flash's True is documentation
+    too, said so on its entry).
     A consumer that forces a named tool consults this to decide whether to arm
     its bounded validate/retry loop: for a False model it sends tool_choice
     "auto" (which `tool_choice_named` already emits) and retries a tool-free
@@ -1522,8 +1637,8 @@ def rejected_sampling_params(model):
 
     Empty for an endpoint that takes what it is sent, and empty equally for one
     nobody has established a refusal for: this reports declared refusals, never
-    acceptances. Today: Opus 4.7+ and Sonnet 5 refuse all of
-    `temperature`/`top_p`/`top_k`; the GPT-5.x reasoning entries refuse
+    acceptances. Today: Opus 4.7+, Sonnet 5 and the 5.5 generation refuse all
+    of `temperature`/`top_p`/`top_k`; the GPT-5.x reasoning entries refuse
     `temperature`; google/gemini-3.6-flash and google/gemini-3.7-flash refuse
     all three (their pinned Vertex endpoints list none of them in
     supported_parameters — confirmed live 2026-07-24 and read from the
@@ -1569,7 +1684,7 @@ def thinking_support(model):
     those; a consumer reads this to size caps deliberately instead of inheriting
     a default it never chose.
 
-    None means the entry has not declared its thinking surface — four of the 17
+    None means the entry has not declared its thinking surface — four of the 20
     entries today: one routed entry, and the three retired ids. It does NOT
     mean "no thinking": it means direktoro will refuse
     to emit a thinking shape for that model rather than guess one. Raises

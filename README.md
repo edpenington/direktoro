@@ -208,7 +208,7 @@ which table priced it.
   response carries the `wire_request` actually sent and a plain-dict
   `raw_response`, so a consumer's audit log is redact-and-write.
 
-- **Model registry** — 17 entries: eleven direct (Anthropic and OpenAI) and
+- **Model registry** — 20 entries: fourteen direct (Anthropic and OpenAI) and
   six routed through OpenRouter. Each records provider, base URL, key
   environment variable, wire protocol, and capability flags for vision, forced
   tool choice and sampling controls, including the documented value range per
@@ -218,7 +218,7 @@ which table priced it.
   otherwise report as multi-modal, and a consumer reading it would send image
   parts and be billed for the rejection. Every entry is vision-capable today,
   which is a fact about the table rather than something a new entry inherits.
-  Thirteen of the seventeen declare a thinking surface: the six live Anthropic
+  Sixteen of the twenty declare a thinking surface: the nine live Anthropic
   entries and both GPT-5.6 entries from the published reference, four routed
   entries from live probes — one of which declares an *empty* surface, an
   instruct endpoint probed to take no reasoning parameter at all — and one
@@ -257,7 +257,9 @@ which table priced it.
   OpenAI-family reasoning level, where disabling rides as `"none"`. Because the
   registry knows each model's surface, a request the endpoint would answer with
   a 400 — `budget_tokens` on a family that removed it, an effort level a model
-  does not have, a temperature on a request that also turns thinking on —
+  does not have, a temperature on a request that also turns thinking on,
+  `disabled` on Claude Sonnet 5.5 (whose off-switch is its own mode,
+  `between_tools`, which the caller names and nothing substitutes) —
   raises `ThinkingUnsupported` before a client exists; so does a `max_tokens` a
   thinking call cannot answer within, which the endpoint would accept and then
   spend entirely on reasoning. Effort and mode reach the call-identity block
@@ -337,7 +339,7 @@ gateway-served endpoint whose upstream diverges from the model's own reference,
 a value the reference declines to enumerate, a behaviour nobody wrote down. So
 what the table rests on today is:
 
-- **The eleven direct entries** rest on the vendor's **published model
+- **The fourteen direct entries** rest on the vendor's **published model
   reference** — the model and deprecation tables, the migration guide, the
   thinking and reasoning documentation, the API reference. No Anthropic or
   OpenAI endpoint was called to establish any of them, and none needs to be.
