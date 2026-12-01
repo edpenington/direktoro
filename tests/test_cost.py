@@ -632,6 +632,9 @@ class TestAnthropicCapabilityBlock:
 
     # (model id, rejects the temperature parameter)
     VERIFIED = [
+        ("claude-opus-5-5", True),
+        ("claude-sonnet-5-5", True),
+        ("claude-haiku-5-5", True),
         ("claude-opus-5", True),
         ("claude-opus-4-8", True),
         ("claude-opus-4-7", True),

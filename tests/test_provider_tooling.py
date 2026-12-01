@@ -90,6 +90,18 @@ class TestSupportsForcedToolChoicePredicate:
         for m in ("z-ai/glm-5v-turbo", "z-ai/glm-4.6v"):
             assert supports_forced_tool_choice(m) is False, m
 
+    def test_false_for_opus_and_sonnet_5_5_and_true_for_haiku_5_5(self):
+        # Anthropic documents Opus 5.5 and Sonnet 5.5 as rejecting forced tool
+        # use on every request (thinking documentation, read 2026-12-01), so a
+        # call site forcing the tool degrades to auto with no change of its
+        # own. Haiku 5.5 is not among them.
+        for m in ("claude-opus-5-5", "claude-sonnet-5-5"):
+            assert supports_forced_tool_choice(m) is False, m
+            assert tool_choice_named(m, "record_answer") == {"type": "auto"}
+        assert supports_forced_tool_choice("claude-haiku-5-5") is True
+        assert tool_choice_named("claude-haiku-5-5", "record_answer") == {
+            "type": "tool", "name": "record_answer"}
+
     def test_unknown_model_raises(self):
         with pytest.raises(ValueError):
             supports_forced_tool_choice("totally-made-up-model-9000")

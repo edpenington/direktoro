@@ -32,12 +32,13 @@ from datetime import date
 # to an entry — a rate, a date, a source, an addition, a removal. It is
 # independent of the package version: a release that leaves the table alone
 # leaves this alone.
-PRICES_VERSION = 1
+PRICES_VERSION = 2
 
-# The read date and vendor page behind every entry below. One of each per
-# vendor today, so they are named once here and carried into the entries rather
-# than retyped on every row.
+# The read dates and vendor pages behind the entries below, named once here and
+# carried into the entries rather than retyped on every row. `_READ_5_5` is the
+# re-read that added the 5.5 generation and corrected Sonnet 5's entry.
 _READ = "2026-08-07"
+_READ_5_5 = "2026-12-01"
 _ANTHROPIC_PRICING = "https://platform.claude.com/docs/en/about-claude/pricing"
 _OPENAI_PRICING = "https://developers.openai.com/api/docs/pricing"
 
@@ -96,17 +97,32 @@ PRICES = {
     # ---- Anthropic ----------------------------------------------------------
     # `cache_read_per_1m` is the page's "Cache Hits & Refreshes" column;
     # `cache_write_per_1m` is its "5m Cache Writes" column.
+    #
+    # Opus 5.5 and Sonnet 5.5 read cache hits at 0.05x the base input rate
+    # (the page's footnote 2), not the usual 0.1x.
+    "claude-opus-5-5": PriceEntry(
+        4.00, 20.00, 0.20, 5.00, as_of=_READ_5_5, source=_ANTHROPIC_PRICING),
+    "claude-sonnet-5-5": PriceEntry(
+        2.00, 10.00, 0.10, 2.50, as_of=_READ_5_5, source=_ANTHROPIC_PRICING),
+    # Page row "Claude Haiku 5.5 (for prompts up to 100,000 tokens)". The page
+    # prices this model in two bands by prompt length, and a request whose
+    # prompt (cache reads and writes included) is over 100,000 tokens pays
+    # 0.50 / 2.50 / 0.05 / 0.625 for the whole request. That is a long-context
+    # band, which this table does not model (see the module docstring), so a
+    # caller sending longer prompts supplies those rates itself.
+    "claude-haiku-5-5": PriceEntry(
+        0.10, 0.50, 0.01, 0.125, as_of=_READ_5_5, source=_ANTHROPIC_PRICING),
     "claude-opus-5": PriceEntry(
         5.00, 25.00, 0.50, 6.25, as_of=_READ, source=_ANTHROPIC_PRICING),
     "claude-opus-4-8": PriceEntry(
         5.00, 25.00, 0.50, 6.25, as_of=_READ, source=_ANTHROPIC_PRICING),
     "claude-opus-4-7": PriceEntry(
         5.00, 25.00, 0.50, 6.25, as_of=_READ, source=_ANTHROPIC_PRICING),
-    # Introductory pricing through 2026-08-31; from 2026-09-01 the published
-    # rate is 3.00 / 15.00 / 0.30 / 3.75 — update this entry and bump
-    # PRICES_VERSION then.
+    # Launched as introductory pricing through 2026-08-31. The page now states
+    # it "is now the standard price" and that the scheduled rise to 3.00 /
+    # 15.00 "will not occur", so the rates stand and the read date moves.
     "claude-sonnet-5": PriceEntry(
-        2.00, 10.00, 0.20, 2.50, as_of=_READ, source=_ANTHROPIC_PRICING),
+        2.00, 10.00, 0.20, 2.50, as_of=_READ_5_5, source=_ANTHROPIC_PRICING),
     "claude-sonnet-4-6": PriceEntry(
         3.00, 15.00, 0.30, 3.75, as_of=_READ, source=_ANTHROPIC_PRICING),
     # Page row "Claude Haiku 4.5".

@@ -49,7 +49,7 @@ from typing import Any, Optional
 from direktoro.errors import ProviderError
 from direktoro.registry import (
     EFFORT_LEVELS, PROVIDER_ANTHROPIC, SAMPLING_PARAMS, THINKING_ADAPTIVE,
-    THINKING_BUDGET,
+    THINKING_BETWEEN_TOOLS, THINKING_BUDGET,
     THINKING_DISABLED, THINKING_DISPLAYS, THINKING_MODES,
     WIRE_CHAT_COMPLETIONS, WIRE_RESPONSES, model_info)
 from direktoro.routing import (
@@ -362,9 +362,13 @@ class Thinking:
     caller can set the depth without touching the mode or vice versa:
 
       - `mode`: `"adaptive"` (the model decides when and how much to think),
-        `"disabled"` (no thinking), or `"budget"` (a fixed thinking-token
-        budget — pre-4.6 endpoints only; the 4.7+ families return 400 for it).
-        Emitted as Anthropic's `thinking` parameter.
+        `"disabled"` (no thinking), `"budget"` (a fixed thinking-token
+        budget — pre-4.6 endpoints only; the 4.7+ families return 400 for it),
+        or `"between_tools"` (no up-front thinking, progress notes between
+        tool calls still returned as thinking blocks — Claude Sonnet 5.5
+        only, where `"disabled"` is a 400). Emitted as Anthropic's `thinking`
+        parameter. `"disabled"` and `"between_tools"` are different requests
+        and neither is ever sent in place of the other.
       - `effort`: one of `EFFORT_LEVELS`. Emitted as Anthropic's
         `output_config: {"effort": ...}`. Independent of `mode`: effort governs
         how much the model spends overall, thinking governs whether it reasons
@@ -375,7 +379,8 @@ class Thinking:
       - `display`: `"summarized"` to get readable thinking text back, or
         `"omitted"` for empty thinking blocks. Valid with either ON-mode
         (`"adaptive"` and `"budget"`); invalid with `mode="disabled"`, where
-        there is nothing to display. The default is per-model, not per-field:
+        there is nothing to display, and with `mode="between_tools"`, which
+        takes no other field. The default is per-model, not per-field:
         `"omitted"` from the 4.7 generation on, `"summarized"` before it. The
         setting changes what comes BACK, never what is billed.
 
@@ -445,6 +450,13 @@ class Thinking:
                     "disabled thinking produces no thinking block, so there is "
                     "nothing to display. Drop the display, or ask for "
                     f"mode={THINKING_ADAPTIVE!r} / {THINKING_BUDGET!r}.")
+            if self.mode == THINKING_BETWEEN_TOOLS:
+                raise ValueError(
+                    "Thinking.display is invalid with mode='between_tools': "
+                    "that thinking block takes no other field (Anthropic "
+                    "returns a 400), and its progress notes already come back "
+                    "with their text. Drop the display, or ask for "
+                    f"mode={THINKING_ADAPTIVE!r}.")
             if self.mode is None:
                 raise ValueError(
                     "Thinking.display needs a thinking mode to ride on; an "
@@ -611,6 +623,19 @@ def _thinking_params(model, info, thinking, *, max_tokens):
                 # the request is satisfied by emitting nothing. See the
                 # docstring: same wire, same behaviour, same identity.
                 return params
+            if THINKING_BETWEEN_TOOLS in support.modes:
+                # Named, not substituted: `between_tools` is a different wire
+                # value with a different behaviour, so sending it here would
+                # record a request the caller never made.
+                raise ThinkingUnsupported(
+                    f"model {model!r} does not accept "
+                    f"`{{'type': 'disabled'}}` (the endpoint returns a 400). "
+                    f"Its lowest setting is Thinking(mode="
+                    f"{THINKING_BETWEEN_TOOLS!r}), which turns up-front "
+                    f"thinking off but still returns the model's progress "
+                    f"notes between tool calls as thinking blocks; or keep "
+                    f"mode={THINKING_ADAPTIVE!r} at a low effort. Name the "
+                    f"one you mean.")
             raise ThinkingUnsupported(
                 f"model {model!r} thinks by default and does not accept "
                 f"`{{'type': 'disabled'}}`, so thinking cannot be turned off "
@@ -628,6 +653,29 @@ def _thinking_params(model, info, thinking, *, max_tokens):
                 + ". The pair returns a 400. Lower the effort, or leave "
                   "thinking enabled.")
         params["thinking"] = {"type": "disabled"}
+
+    elif mode == THINKING_BETWEEN_TOOLS:
+        if THINKING_BETWEEN_TOOLS not in support.modes:
+            raise ThinkingUnsupported(
+                f"model {model!r} does not accept "
+                f"`{{'type': 'between_tools'}}` (only Claude Sonnet 5.5 "
+                f"does; every other model returns a 400); it accepts "
+                f"{list(support.modes)}.")
+        effective = thinking.effort or support.default_effort
+        cap = support.between_tools_max_effort
+        if cap is not None and effective is not None and \
+                EFFORT_LEVELS.index(effective) > EFFORT_LEVELS.index(cap):
+            raise ThinkingUnsupported(
+                f"model {model!r} accepts `thinking={{'type': "
+                f"'between_tools'}}` only at effort {cap!r} or below, and "
+                f"this call is at {effective!r}"
+                + ("" if thinking.effort is not None else
+                   " (the level in force when `effort` is omitted)")
+                + ". The pair returns a 400. Lower the effort, or use "
+                  "adaptive thinking.")
+        # The block carries `type` alone: the endpoint refuses any other
+        # field beside it, and `Thinking` already refused a display.
+        params["thinking"] = {"type": "between_tools"}
 
     else:  # THINKING_BUDGET
         if THINKING_BUDGET not in support.modes:
@@ -691,9 +739,9 @@ def _openai_family_thinking_params(model, info, support, thinking):
         default it IS the omitted-state behaviour, and emitting a level for
         it would fold a value into call identity that nobody chose.
 
-    `budget_tokens` and `display` are Anthropic wire concepts with no
-    rendering on these wires, so a spec carrying either is refused rather
-    than partly honoured.
+    `budget_tokens`, `display` and mode "between_tools" are Anthropic wire
+    concepts with no rendering on these wires, so a spec carrying any of them
+    is refused rather than partly honoured.
     """
     if thinking.budget_tokens is not None:
         raise ThinkingUnsupported(
@@ -704,6 +752,11 @@ def _openai_family_thinking_params(model, info, support, thinking):
         raise ThinkingUnsupported(
             f"model {model!r} is served by {info.provider!r}, whose wire has "
             f"no `thinking.display`: the setting cannot be rendered for it.")
+    if thinking.mode == THINKING_BETWEEN_TOOLS:
+        raise ThinkingUnsupported(
+            f"model {model!r} is served by {info.provider!r}, whose wire has "
+            f"no `between_tools` setting: it is an Anthropic thinking type "
+            f"that only Claude Sonnet 5.5 accepts.")
 
     params = {}
     if thinking.effort is not None:
@@ -767,8 +820,10 @@ def _openai_family_thinking_params(model, info, support, thinking):
 
 
 # The `thinking.type` values that mean thinking is ACTIVE for this request.
-# `disabled` is not one of them, and an effort-only spec emits no thinking key
-# at all.
+# `disabled` and `between_tools` are not among them, and an effort-only spec
+# emits no thinking key at all. (Only Sonnet 5.5 takes `between_tools`, and it
+# refuses the sampling controls outright, so the question this answers never
+# arises for it.)
 _THINKING_ON_TYPES = ("adaptive", "enabled")
 
 # The window `top_p` is documented to be allowed in on a request that also
@@ -928,7 +983,10 @@ def _reason_the_call_thinks(info, thinking):
     if support is None:
         return None
     if thinking is not None:
-        if thinking.mode == THINKING_DISABLED:
+        # `between_tools` runs no up-front thinking ("the model does no
+        # extended thinking"); its progress notes are short and sit only
+        # between tool calls, so there is no reasoning for the cap to starve.
+        if thinking.mode in (THINKING_DISABLED, THINKING_BETWEEN_TOOLS):
             return None
         if thinking.mode in (THINKING_ADAPTIVE, THINKING_BUDGET):
             return f"the call asks for {thinking.mode!r} thinking"
