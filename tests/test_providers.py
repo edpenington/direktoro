@@ -41,6 +41,12 @@ from direktoro.registry import (
     WIRE_CHAT_COMPLETIONS, model_info)
 from direktoro.routing import ProviderRouteMismatch
 
+# What an SDK exception is built around. openai-python reads `.headers` off the
+# request (to strip credentials before keeping it) and the redirect history off
+# the response, from 3.x on, so a bare None no longer constructs one.
+_REQUEST = SimpleNamespace(headers={}, stream=None, extensions={})
+_SERVED = {"request": _REQUEST, "history": [], "next_request": None}
+
 
 PNG = b"\x89PNG\r\n\x1a\nfake-bytes"
 PNG_B64 = base64.b64encode(PNG).decode("ascii")
@@ -848,7 +854,7 @@ class TestAnthropicAdapter:
             def _boom(self, **kwargs):
                 raise anthropic.RateLimitError(
                     "429", response=SimpleNamespace(
-                        status_code=429, headers={}, request=None),
+                        status_code=429, headers={}, **_SERVED),
                     body=None)
 
         adapter = AnthropicAdapter(_BoomClient())
@@ -1630,7 +1636,7 @@ _RETRYABLE = (ProviderRateLimitError, ProviderRetryableError)
 def _status_error(sdk, cls_name, code):
     cls = getattr(sdk, cls_name)
     return cls(f"{code} from the provider", response=SimpleNamespace(
-        status_code=code, headers={}, request=None), body=None)
+        status_code=code, headers={}, **_SERVED), body=None)
 
 
 def _translator_cases(sdk):
@@ -1651,13 +1657,13 @@ def _translator_cases(sdk):
         # A connection that never established cannot have been served, so a
         # retry cannot be charged twice.
         ("connection error",
-         sdk.APIConnectionError(message="connection refused", request=None),
+         sdk.APIConnectionError(message="connection refused", request=_REQUEST),
          ProviderRetryableError, True),
         # A timeout MAY already have been served and billed while the response
         # was lost, so retrying risks paying twice and recording once. Deliberate
         # and stated; note APITimeoutError subclasses APIConnectionError, so this
         # row is also what pins the clause ORDER in the translator.
-        ("timeout", sdk.APITimeoutError(request=None), ProviderError, False),
+        ("timeout", sdk.APITimeoutError(request=_REQUEST), ProviderError, False),
     ]
 
 
@@ -1686,7 +1692,7 @@ class TestAnthropicErrorTranslation:
     def test_connection_error_records_no_status(self):
         # It never reached one; None is the honest value, not a stand-in.
         out = _translate_anthropic_error(
-            _sdk("anthropic").APIConnectionError(message="boom", request=None))
+            _sdk("anthropic").APIConnectionError(message="boom", request=_REQUEST))
         assert out.status_code is None
 
     def test_a_non_sdk_exception_passes_through_unchanged(self):
@@ -1710,7 +1716,7 @@ class TestOpenAIErrorTranslation:
 
     def test_connection_error_records_no_status(self):
         out = _translate_openai_error(
-            _sdk("openai").APIConnectionError(message="boom", request=None))
+            _sdk("openai").APIConnectionError(message="boom", request=_REQUEST))
         assert out.status_code is None
 
     def test_a_non_sdk_exception_passes_through_unchanged(self):
@@ -1749,7 +1755,7 @@ class TestA429ThatNoWaitCanClear:
         return sdk.RateLimitError(f"Error code: 429 - {body}", body=body,
                                   response=SimpleNamespace(
                                       status_code=429, headers={},
-                                      request=None))
+                                      **_SERVED))
 
     def test_a_spent_account_is_not_a_rate_limit(self):
         out = _translate_openai_error(self._rate_limit(self.SPENT))
@@ -1816,7 +1822,7 @@ class TestA429ThatNoWaitCanClear:
             "Error code: 403", body={"message": "Flagged", "code": 403,
                                      "metadata": metadata},
             response=SimpleNamespace(status_code=403, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert type(out) is ProviderError
         assert not isinstance(out, ProviderAccountError)
 
@@ -1828,7 +1834,7 @@ class TestA429ThatNoWaitCanClear:
         out = _translate_openai_error(sdk.PermissionDeniedError(
             "Error code: 403", body={"message": "Forbidden", "code": 403},
             response=SimpleNamespace(status_code=403, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert type(out) is ProviderAccountError
 
     def test_the_providers_own_sentence_survives_translation(self):
@@ -1930,7 +1936,7 @@ class TestTheProvidersSentenceArrivesWhole:
         out = _translate_openai_error(sdk.RateLimitError(
             f"Error code: 429 - {body}", body=body,
             response=SimpleNamespace(status_code=429, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert out.provider_message == (
             "You have no credits remaining. Add credits to continue using the "
             "API at https://platform.openai.com/settings/organization/"
@@ -1953,7 +1959,7 @@ class TestTheProvidersSentenceArrivesWhole:
         out = _translate_anthropic_error(sdk.AuthenticationError(
             "Error code: 401", body=body,
             response=SimpleNamespace(status_code=401, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert out.provider_message == "invalid x-api-key"
 
     def test_every_translated_class_carries_it_not_only_account_failures(self):
@@ -1965,7 +1971,7 @@ class TestTheProvidersSentenceArrivesWhole:
         out = _translate_openai_error(sdk.InternalServerError(
             "Error code: 500", body=body,
             response=SimpleNamespace(status_code=500, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert type(out) is ProviderRetryableError
         assert out.provider_message == (
             "The server had an error processing your request")
@@ -2009,7 +2015,7 @@ class TestTheProvidersSentenceArrivesWhole:
         out = _translate_openai_error(sdk.RateLimitError(
             "Error code: 429", body=body,
             response=SimpleNamespace(status_code=429, headers={},
-                                     request=None)))
+                                     **_SERVED)))
         assert out.provider_message is None
         assert str(out)
 
@@ -2093,7 +2099,7 @@ class TestRetryLoopActsOnTheTranslatedClass:
 
     def test_a_translated_timeout_is_not_retried(self):
         sdk = _sdk("anthropic")
-        translated = _translate_anthropic_error(sdk.APITimeoutError(request=None))
+        translated = _translate_anthropic_error(sdk.APITimeoutError(request=_REQUEST))
 
         class _Adapter:
             calls = 0
